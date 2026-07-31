@@ -26,6 +26,9 @@ function matchesSearch(animal, query) {
 function computeDuplicateAreteGroups(animales) {
   const groups = {};
   for (const a of animales) {
+    // Los becerros (cría) usan el arete morado en versión pequeña y pueden
+    // repetir el arete de su madre; no se cuentan como duplicado.
+    if (a.categoria === 'cria') continue;
     const key = a.arete_local;
     if (key == null || key === '') continue;
     if (!groups[key]) groups[key] = [];
