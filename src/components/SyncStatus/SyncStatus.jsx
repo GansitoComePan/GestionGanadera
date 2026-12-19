@@ -47,7 +47,7 @@ export function SyncStatus({ db = defaultDb } = {}) {
   const showSyncButton = localStorage.getItem('sync_show_button') !== 'false';
 
   const pendingItems = useLiveQuery(
-    () => db.outbox.where('status').anyOf('pending', 'failed', 'waiting_ref').toArray(),
+    () => db.outbox.where('status').anyOf('pending', 'failed', 'waiting_ref', 'syncing').toArray(),
     [db]
   );
 
@@ -126,6 +126,9 @@ export function SyncStatus({ db = defaultDb } = {}) {
                   )}
                   {item.status === 'waiting_ref' && (
                     <span className="sync-status__item-waiting">esperando referencia</span>
+                  )}
+                  {item.status === 'syncing' && (
+                    <span className="sync-status__item-pending">subiendo…</span>
                   )}
                   {item.status === 'pending' && (
                     <span className="sync-status__item-pending">pendiente</span>

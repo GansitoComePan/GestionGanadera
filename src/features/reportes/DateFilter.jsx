@@ -1,3 +1,4 @@
+import { localDateIso } from '../../lib/dates.js';
 import './DateFilter.css';
 
 const PRESETS = [
@@ -8,8 +9,9 @@ const PRESETS = [
   { key: '1y', label: '1 año' },
 ];
 
+// Fecha local (no UTC): ver src/lib/dates.js.
 function toISODate(d) {
-  return d.toISOString().slice(0, 10);
+  return localDateIso(d);
 }
 
 function resolvePreset(key) {

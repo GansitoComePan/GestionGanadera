@@ -1,5 +1,6 @@
 import { ENTITIES } from './db.js';
 import { syncConfig, EPOCH_ISO } from './config.js';
+import { todayLocalIso } from '../lib/dates.js';
 
 /**
  * MOTOR DE SYNC (headless, sin React).
@@ -90,6 +91,35 @@ const OPTIONAL_FKS = new Set([
 // indefinidamente hasta que el referenciado sincronice.
 export class UnresolvedReferenceError extends Error {}
 
+// Fallo TRANSITORIO: no hay red (o la sesión expiró y aún no se refresca).
+// No es culpa de la operación: reintentarla más tarde la va a resolver sola.
+// Antes se trataba como fallo real (attempts++), así que un registro creado
+// en el campo sin señal llegaba a maxRetries en un par de minutos y quedaba
+// como dead-letter: ya no se subía nunca sin el botón "Reintentar".
+// Ahora: sin attempts++, sin dead-letter, y se corta el drenado (si no hay
+// red para esta op, tampoco la hay para las siguientes).
+export class TransientSyncError extends Error {}
+
+const TRANSIENT_PATTERN =
+  /failed to fetch|fetch failed|networkerror|network request failed|load failed|err_internet|enotfound|econn|etimedout|timeout|aborted|jwt expired|pgrst30/i;
+
+// ¿El error de Supabase es transitorio (red/sesión) y no un rechazo real del
+// server? Los rechazos de Postgres/PostgREST traen `code` (p.ej. '23505'
+// duplicado, '23503' FK); los fallos de red llegan sin code y con mensajes
+// tipo "TypeError: Failed to fetch".
+// `checkNavigator`: en un push real, si el teléfono dice que no hay red,
+// cualquier error es transitorio. Al revisar errores VIEJOS guardados en el
+// outbox (recoverStuckOps) sólo cuenta el mensaje, no la señal de ahora.
+export function isTransientError(error, { checkNavigator = true } = {}) {
+  if (checkNavigator && typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const message = String(error?.message ?? error ?? '');
+  const code = String(error?.code ?? '');
+  if (/^PGRST30/i.test(code)) return true; // JWT expirado / inválido
+  // Con code = rechazo real del server (duplicado, FK, etc.), salvo JWT vencido.
+  if (code && code !== '0') return /jwt expired/i.test(message);
+  return TRANSIENT_PATTERN.test(message);
+}
+
 async function resolveForeignKeys(db, entity, payload) {
   const fkMap = FK_FIELDS[entity];
   if (!fkMap) return { ...payload }; // sin FKs que traducir; copia igual (pushOne muta deleted_at).
@@ -101,6 +131,17 @@ async function resolveForeignKeys(db, entity, payload) {
 
     const target = await db[targetEntity].get(localId);
     if (!target) {
+      // El valor puede ser YA un id del server: pasa cuando un pull trajo el
+      // registro antes que su referenciado (p.ej. la cría antes que la madre
+      // en un teléfono nuevo) y la traducción id→client_id no pudo hacerse en
+      // ese momento. Si hay un registro local con ese `id`, la FK ya está
+      // lista para el server. Sin esto, cualquier edición de ese registro se
+      // quedaba en 'waiting_ref' para siempre.
+      const byServerId = await db[targetEntity].where('id').equals(localId).first();
+      if (byServerId?.id) {
+        resolved[field] = byServerId.id;
+        continue;
+      }
       // Si la FK es opcional y el referenciado no existe, limpiamos el
       // campo en lugar de atascar la operación esperando para siempre.
       if (OPTIONAL_FKS.has(`${entity}.${field}`)) {
@@ -119,6 +160,71 @@ async function resolveForeignKeys(db, entity, payload) {
     resolved[field] = target.id;
   }
   return resolved;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// REPARACIÓN LOCAL DE FKs (id del server → client_id)
+//
+// reconcile() traduce cada FK que baja del server (id real) al client_id
+// local, pero SÓLO si el referenciado ya está en la base local en ese
+// momento. El pull recorre las filas por updated_at, así que en un teléfono
+// nuevo la cría puede llegar antes que su madre (o un animal antes que su
+// potrero): esa FK se quedaba con el id del server y la UI, que busca por
+// client_id, no encontraba a la madre ni al potrero.
+//
+// Esta pasada, con todo ya descargado, convierte esos ids del server al
+// client_id que les corresponde. Es una corrección de REPRESENTACIÓN LOCAL:
+// escribe directo en Dexie, sin outbox (el server ya tiene el id correcto)
+// y sin tocar updated_at (no altera el LWW). Si el referenciado todavía no
+// existe localmente, deja el valor como está; la próxima pasada lo arregla.
+// ─────────────────────────────────────────────────────────────────────────
+export async function repairForeignKeys(db) {
+  const targets = new Set();
+  for (const fkMap of Object.values(FK_FIELDS)) {
+    for (const t of Object.values(fkMap)) targets.add(t);
+  }
+
+  // Índices en memoria por entidad referenciada (una lectura por tabla):
+  // client_ids existentes y mapa id del server → client_id.
+  const index = {};
+  for (const t of targets) {
+    const rows = await db[t].toArray();
+    const clientIds = new Set();
+    const byServerId = new Map();
+    for (const r of rows) {
+      clientIds.add(r.client_id);
+      if (r.id) byServerId.set(r.id, r.client_id);
+    }
+    index[t] = { clientIds, byServerId };
+  }
+
+  let fixed = 0;
+  for (const [entity, fkMap] of Object.entries(FK_FIELDS)) {
+    // Lectura + escritura en la misma transacción: si el usuario edita una
+    // fila al mismo tiempo, no la pisamos con una copia vieja.
+    fixed += await db.transaction('rw', db[entity], async () => {
+      const rows = await db[entity].toArray();
+      const changed = [];
+      for (const row of rows) {
+        let patched = null;
+        for (const [field, t] of Object.entries(fkMap)) {
+          const value = row[field];
+          if (value == null) continue;
+          const { clientIds, byServerId } = index[t];
+          if (clientIds.has(value)) continue; // ya es un client_id local
+          const clientId = byServerId.get(value);
+          if (clientId && clientId !== value) {
+            patched = patched ?? { ...row };
+            patched[field] = clientId;
+          }
+        }
+        if (patched) changed.push(patched);
+      }
+      if (changed.length > 0) await db[entity].bulkPut(changed);
+      return changed.length;
+    });
+  }
+  return fixed;
 }
 
 export function createEngine({ db, supabase, config = syncConfig } = {}) {
@@ -184,6 +290,17 @@ export function createEngine({ db, supabase, config = syncConfig } = {}) {
         await db.outbox.delete(op.id);
         result.pushed++;
       } catch (err) {
+        if (err instanceof TransientSyncError) {
+          // Sin red / sesión por refrescar: la op vuelve a 'pending' intacta
+          // (sin attempts++, sin backoff, sin dead-letter) y cortamos el
+          // drenado; el siguiente ciclo con señal la sube.
+          await db.outbox.update(op.id, {
+            status: op.status === 'failed' ? 'failed' : 'pending',
+            last_error: String(err.message ?? err),
+          });
+          result.transient = (result.transient ?? 0) + 1;
+          break;
+        }
         if (err instanceof UnresolvedReferenceError) {
           // Espera legítima, no fallo: NO attempts++, NO backoff, NO dead-letter.
           await db.outbox.update(op.id, {
@@ -219,7 +336,7 @@ export function createEngine({ db, supabase, config = syncConfig } = {}) {
     // Normalizar fecha vacía → hoy. Parchea outbox entries atascados con
     // fecha="" que Postgres rechaza (invalid input syntax for type date).
     if (op.entity === 'movimientos' && (!payload.fecha || payload.fecha === '')) {
-      payload.fecha = new Date().toISOString().slice(0, 10);
+      payload.fecha = todayLocalIso(); // fecha LOCAL, no UTC (ver lib/dates.js)
     }
 
     // 'delete' se propaga como update soft: garantizamos deleted_at seteado.
@@ -227,9 +344,19 @@ export function createEngine({ db, supabase, config = syncConfig } = {}) {
       payload.deleted_at = new Date().toISOString();
     }
 
-    const { error } = await supabase
-      .from(op.entity)
-      .upsert(payload, { onConflict: 'client_id' });
+    let error;
+    try {
+      ({ error } = await supabase
+        .from(op.entity)
+        .upsert(payload, { onConflict: 'client_id' }));
+    } catch (thrown) {
+      // fetch puede lanzar en vez de devolver { error } (p.ej. sin red).
+      error = thrown;
+    }
+
+    if (error && isTransientError(error)) {
+      throw new TransientSyncError(error.message || 'sin conexión');
+    }
 
     // Un rechazo por FK que la traducción de arriba no haya anticipado (p.ej.
     // el referenciado se borró en el server) también cae aquí como error
@@ -336,17 +463,48 @@ export function createEngine({ db, supabase, config = syncConfig } = {}) {
   // ═══════════════════════════════════════════════════════════════════
   // CICLO — push luego pull, con lock de reentrada
   // ═══════════════════════════════════════════════════════════════════
+  // ── Recuperación al arrancar ─────────────────────────────────────────
+  // Una op en 'syncing' cuando esta instancia del motor todavía no ha
+  // corrido ningún ciclo es HUÉRFANA: la app se cerró (o el navegador mató la
+  // pestaña) a mitad de un push. Antes se quedaba en 'syncing' para siempre:
+  // push() la saltaba y el contador de pendientes no la mostraba. Se
+  // devuelve a 'pending'. Si otra pestaña abierta la estuviera subiendo
+  // justo ahora, reenviarla es inofensivo (upsert idempotente por client_id).
+  //
+  // Además revive las ops que quedaron como dead-letter SÓLO por falta de
+  // red (bug anterior: sin señal, cada ciclo contaba como intento fallido).
+  // Los rechazos reales del server (duplicado, FK…) siguen en dead-letter.
+  let recovered = false;
+  async function recoverStuckOps() {
+    const orphaned = await db.outbox
+      .where('status').equals('syncing')
+      .modify({ status: 'pending' });
+    const revived = await db.outbox
+      .where('status').equals('failed')
+      .filter((op) => op.last_error != null
+        && isTransientError({ message: op.last_error }, { checkNavigator: false }))
+      .modify({ status: 'pending', attempts: 0, next_retry_at: null });
+    return { orphaned, revived };
+  }
+
   async function sync() {
     if (running) return { skipped: true, reason: 'already-running' };
     running = true;
     notifySyncState(true);
     let result;
     try {
+      if (!recovered) {
+        await recoverStuckOps();
+        await repairForeignKeys(db);
+        recovered = true;
+      }
       const pushResult = await push();
       const pullResult = await pull();
       // Después del pull, las entidades referenciadas pueden haber llegado.
-      // Reseteamos waiting_ref → pending para que el próximo push las resuelva.
+      // Reparamos FKs que hayan quedado con id del server y reseteamos
+      // waiting_ref → pending para que el próximo push las resuelva.
       if (pullResult.applied > 0) {
+        await repairForeignKeys(db);
         const waitingRefs = await db.outbox.where('status').equals('waiting_ref').toArray();
         for (const op of waitingRefs) {
           await db.outbox.update(op.id, { status: 'pending' });
@@ -366,6 +524,10 @@ export function createEngine({ db, supabase, config = syncConfig } = {}) {
   let timer = null;
   function start(intervalMs = config.intervalMs) {
     if (timer) return;
+    // Primer ciclo inmediato (no esperar al primer tick): la recuperación de
+    // ops atoradas y la reparación de FKs corren apenas se abre la app, y lo
+    // pendiente sube en cuanto hay señal.
+    sync().catch(() => { /* errores por-op ya quedan en outbox.last_error */ });
     timer = setInterval(() => {
       // sync() ya es reentrante-seguro; si uno sigue corriendo, éste sale.
       sync().catch(() => { /* errores por-op ya quedan en outbox.last_error */ });
@@ -385,6 +547,8 @@ export function createEngine({ db, supabase, config = syncConfig } = {}) {
     start,
     stop,
     isRunning: () => running,
+    recoverStuckOps,
+    repairForeignKeys: () => repairForeignKeys(db),
     getMeta,
     setMeta,
     // Suscripción al estado del ciclo (ver notifySyncState arriba). Usado por

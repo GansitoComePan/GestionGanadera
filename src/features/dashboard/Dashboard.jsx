@@ -10,11 +10,16 @@ export function Dashboard({ db = defaultDb }) {
       db.potreros.filter((p) => p.deleted_at == null).toArray(),
     ]);
 
-    const total = animales.length;
+    // "Animales" y "Por categoría" cuentan sólo el hato vivo; los muertos
+    // aparecen únicamente en "Por estado" (antes inflaban el total).
+    const vivos = animales.filter((a) => a.estado_vida !== 'muerto');
+    const total = vivos.length;
     const porCategoria = {};
     const porEstado = {};
-    for (const a of animales) {
+    for (const a of vivos) {
       porCategoria[a.categoria] = (porCategoria[a.categoria] || 0) + 1;
+    }
+    for (const a of animales) {
       porEstado[a.estado_vida] = (porEstado[a.estado_vida] || 0) + 1;
     }
 
@@ -34,7 +39,7 @@ export function Dashboard({ db = defaultDb }) {
       <div className="dashboard__grid">
         <div className="dashboard__card">
           <span className="dashboard__card-value">{total}</span>
-          <span className="dashboard__card-label">Animales</span>
+          <span className="dashboard__card-label">Animales vivos</span>
         </div>
         <div className="dashboard__card">
           <span className="dashboard__card-value">{potreros}</span>

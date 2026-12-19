@@ -49,7 +49,7 @@ export function Settings({ db = defaultDb } = {}) {
   const isDark = theme === 'dark' || (!theme && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
 
   const pendingItems = useLiveQuery(
-    () => db.outbox.where('status').anyOf('pending', 'failed', 'waiting_ref').toArray(),
+    () => db.outbox.where('status').anyOf('pending', 'failed', 'waiting_ref', 'syncing').toArray(),
     [db]
   );
 
@@ -159,6 +159,9 @@ export function Settings({ db = defaultDb } = {}) {
                         )}
                         {item.status === 'waiting_ref' && (
                           <span className="settings__item-waiting">esperando referencia</span>
+                        )}
+                        {item.status === 'syncing' && (
+                          <span className="settings__item-pending">subiendo…</span>
                         )}
                         {item.status === 'pending' && (
                           <span className="settings__item-pending">pendiente</span>

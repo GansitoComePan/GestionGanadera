@@ -35,10 +35,11 @@ describe('usePendingCount', () => {
       { entity: 'animales', op: 'insert', client_id: 'd', payload: {}, created_at: '', attempts: 0, status: 'waiting_ref' },
     ]);
 
-    // pending + failed + waiting_ref cuentan; syncing NO (op en pleno vuelo).
+    // pending + failed + waiting_ref + syncing cuentan: hasta que el server
+    // confirma, el cambio no está guardado en la nube.
     // waiting_ref (esperando una referencia, ver engine.js) NO es un fallo:
     // cuenta como pendiente normal, no como alarma.
-    await waitFor(() => expect(result.current).toBe(3));
+    await waitFor(() => expect(result.current).toBe(4));
   });
 
   it('reacciona cuando una op sale del outbox (push exitoso la borra)', async () => {

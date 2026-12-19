@@ -1,9 +1,10 @@
 import { useMemo } from 'react';
 import { create, update, softDelete } from '../../sync/writes.js';
 import { db as defaultDb } from '../../sync/db.js';
+import { todayLocalIso } from '../../lib/dates.js';
 
 function todayIso() {
-  return new Date().toISOString().slice(0, 10);
+  return todayLocalIso();
 }
 
 function normalizeFecha(fecha) {

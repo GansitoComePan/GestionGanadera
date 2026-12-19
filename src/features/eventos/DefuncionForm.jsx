@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { db as defaultDb } from '../../sync/db.js';
+import { todayLocalIso } from '../../lib/dates.js';
 import { useEventoMutations } from './useEventoMutations.js';
 import './EventoForm.css';
 
 function todayIso() {
-  return new Date().toISOString().slice(0, 10);
+  return todayLocalIso();
 }
 
 /**

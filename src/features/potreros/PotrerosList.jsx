@@ -17,7 +17,9 @@ export function PotrerosList({ db = defaultDb }) {
 
     const countByPotrero = {};
     for (const a of animales) {
-      if (a.potrero_actual_id) {
+      // Sólo animales vivos: un animal muerto sigue apuntando a su último
+      // potrero, pero ya no está ahí.
+      if (a.potrero_actual_id && a.estado_vida !== 'muerto') {
         countByPotrero[a.potrero_actual_id] = (countByPotrero[a.potrero_actual_id] || 0) + 1;
       }
     }

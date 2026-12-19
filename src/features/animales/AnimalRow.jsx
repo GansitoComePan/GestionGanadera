@@ -1,10 +1,8 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db as defaultDb } from '../../sync/db.js';
 import { capitalize, categoriaLabel } from '../../utils.js';
-import { supabase } from '../../lib/supabaseClient.js';
+import { useFotoUrl } from '../../hooks/useFotoUrl.js';
 import './AnimalRow.css';
-
-const BUCKET = import.meta.env.VITE_SUPABASE_STORAGE_BUCKET ?? 'gestion_ganadera_fotos';
 
 const DASH = '—';
 
@@ -24,22 +22,24 @@ function fallback(value) {
  * no se normaliza casing en la UI.
  */
 export function AnimalRow({ animal, onClick, selectionMode, selected, onToggle, db = defaultDb }) {
-  const fotoThumb = useLiveQuery(
+  // Usa el índice animal_id (antes cada fila recorría TODA la tabla fotos).
+  const foto = useLiveQuery(
     async () => {
-      const f = await db.fotos.filter((f) => f.animal_id === animal.client_id && f.deleted_at == null).first();
+      const f = await db.fotos
+        .where('animal_id').equals(animal.client_id)
+        .filter((x) => x.deleted_at == null)
+        .first();
       if (!f) return null;
-      // Prioriza data_url local sobre Storage URL (requiere bucket público).
+      // Prioriza la copia local (funciona sin señal) sobre Storage.
       const d = await db.fotos_data.get(f.client_id);
-      if (d?.data_url) return d.data_url;
-      if (f.storage_path) {
-        const { data: { publicUrl } } = supabase.storage.from(BUCKET).getPublicUrl(f.storage_path);
-        return publicUrl;
-      }
-      return null;
+      return { dataUrl: d?.data_url ?? null, storagePath: f.storage_path ?? null };
     },
     [db, animal.client_id],
     null
   );
+  // Bucket privado: URL firmada, pedida fuera del liveQuery (ver useFotoUrl).
+  const remoteUrl = useFotoUrl(foto && !foto.dataUrl ? foto.storagePath : null);
+  const fotoThumb = foto?.dataUrl ?? remoteUrl;
 
   function handleClick() {
     if (selectionMode) {

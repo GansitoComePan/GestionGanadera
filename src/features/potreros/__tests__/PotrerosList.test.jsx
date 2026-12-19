@@ -117,6 +117,19 @@ describe('PotrerosList', () => {
     expect(card).toHaveTextContent('2 animales');
   });
 
+  it('no cuenta a los animales muertos en su último potrero', async () => {
+    await db.animales.bulkPut([
+      { client_id: 'a1', arete_local: '1', categoria: 'vaca', estado_vida: 'activo', potrero_actual_id: 'p1', updated_at: '2025-01-01', deleted_at: null },
+      { client_id: 'a2', arete_local: '2', categoria: 'vaca', estado_vida: 'muerto', potrero_actual_id: 'p1', updated_at: '2025-01-01', deleted_at: null },
+    ]);
+
+    render(<PotrerosList db={db} />);
+    await screen.findByText('Morones');
+    const card = screen.getByText('Morones').closest('.potreros__card');
+    await waitFor(() => expect(card).toHaveTextContent('1 animal'));
+    expect(card).not.toHaveTextContent('2 animales');
+  });
+
   it('muestra estado vacío cuando no hay potreros', async () => {
     const emptyDb = freshDb();
     render(<PotrerosList db={emptyDb} />);

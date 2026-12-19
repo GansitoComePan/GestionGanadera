@@ -17,19 +17,16 @@ export default defineConfig({
         display: 'standalone',
         orientation: 'portrait',
         start_url: '.',
+        // Íconos que SÍ existen en /public (generados por
+        // @vite-pwa/assets-generator). 'any maskable' en un mismo ícono está
+        // desaconsejado: el maskable va aparte, con su margen de seguridad.
+        // Este es el ÚNICO manifest de la app (index.html ya no enlaza el
+        // public/manifest.json viejo, que apuntaba a logo192/512 inexistentes).
         icons: [
-          {
-            src: 'pwa-192x192.png',
-            sizes: '192x192',
-            type: 'image/png',
-            purpose: 'any maskable'
-          },
-          {
-            src: 'pwa-512x512.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'any maskable'
-          }
+          { src: 'pwa-64x64.png', sizes: '64x64', type: 'image/png' },
+          { src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' },
+          { src: 'pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: 'maskable-icon-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }
         ]
       },
       workbox: {

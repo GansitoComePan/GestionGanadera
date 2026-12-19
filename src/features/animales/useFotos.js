@@ -4,8 +4,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { writesFor } from '../../sync/writes.js';
 import { db as defaultDb } from '../../sync/db.js';
 import { supabase } from '../../lib/supabaseClient.js';
-
-const BUCKET = import.meta.env.VITE_SUPABASE_STORAGE_BUCKET ?? 'gestion_ganadera_fotos';
+import { FOTOS_BUCKET as BUCKET, forgetFotoUrl } from '../../lib/fotoUrls.js';
+import { useFotoUrl } from '../../hooks/useFotoUrl.js';
 const MAX_DIM = 800;
 const QUALITY = 0.7;
 
@@ -37,14 +37,6 @@ function resizeImage(file) {
   });
 }
 
-function fotoUrl(foto) {
-  if (foto?.storage_path) {
-    const { data: { publicUrl } } = supabase.storage.from(BUCKET).getPublicUrl(foto.storage_path);
-    return publicUrl;
-  }
-  return null;
-}
-
 export function useFotos(animalClientId, db = defaultDb) {
   const writes = useMemo(() => writesFor(db), [db]);
 
@@ -54,7 +46,10 @@ export function useFotos(animalClientId, db = defaultDb) {
   useEffect(() => { setLocalDataUrl(null); }, [animalClientId]);
 
   const fotos = useLiveQuery(
-    () => db.fotos.filter((f) => f.animal_id === animalClientId && f.deleted_at == null).toArray(),
+    () => db.fotos
+      .where('animal_id').equals(animalClientId ?? '')
+      .filter((f) => f.deleted_at == null)
+      .toArray(),
     [db, animalClientId],
     []
   );
@@ -69,9 +64,12 @@ export function useFotos(animalClientId, db = defaultDb) {
     null
   );
 
-  // localDataUrl (inmediato) → persistedDataUrl (después de live query) → Storage URL
-  const fotoPrincipalUrl = localDataUrl ?? persistedDataUrl
-    ?? (fotoPrincipal?.storage_path ? fotoUrl(fotoPrincipal) : null);
+  // localDataUrl (inmediato) → persistedDataUrl (después de live query) →
+  // URL firmada de Storage (bucket privado; sólo si no hay copia local).
+  const remoteUrl = useFotoUrl(
+    localDataUrl || persistedDataUrl ? null : fotoPrincipal?.storage_path ?? null
+  );
+  const fotoPrincipalUrl = localDataUrl ?? persistedDataUrl ?? remoteUrl;
 
   async function addFoto(file) {
     const { data_url, blob } = await resizeImage(file);
@@ -101,6 +99,7 @@ export function useFotos(animalClientId, db = defaultDb) {
   async function removeFoto(fotoClientId) {
     const foto = fotos.find((f) => f.client_id === fotoClientId);
     if (foto?.storage_path) {
+      forgetFotoUrl(foto.storage_path);
       await supabase.storage.from(BUCKET).remove([foto.storage_path]).catch(() => {});
     }
     await writes.fotos.softDelete(fotoClientId);
@@ -114,6 +113,5 @@ export function useFotos(animalClientId, db = defaultDb) {
     fotoPrincipalData: persistedDataUrl,
     addFoto,
     removeFoto,
-    fotoUrl: (f) => fotoUrl(f),
   };
 }

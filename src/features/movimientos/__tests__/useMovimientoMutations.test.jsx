@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createDb } from '../../../sync/db.js';
 import { create, update } from '../../../sync/writes.js';
 import { registrarMovimiento, corregirLote } from '../useMovimientoMutations.js';
+import { todayLocalIso } from '../../../lib/dates.js';
 
 function freshDb() {
   return createDb(`test_${randomUUID()}`);
@@ -120,7 +121,8 @@ describe('registrarMovimiento', () => {
       fecha: '',
     });
 
-    const today = new Date().toISOString().slice(0, 10);
+    // Fecha LOCAL (no UTC): en México después de las 6 pm toISOString() daba mañana.
+    const today = todayLocalIso();
     expect(mov.fecha).toBe(today);
   });
 

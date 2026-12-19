@@ -16,7 +16,10 @@ contraseña).
     0004_triggers_and_functions.sql  # updated_at, eventos terminales, cache de potrero
     0005_views.sql                   # v_potrero_actual + vistas de auditoría de parentescos
     0006_rls_policies.sql            # RLS habilitado, política TEMPORAL "authenticated todo" (histórico)
-    0007_rls_final.sql               # RLS definitivo: políticas explícitas por operación (ver "Modelo de acceso")
+    0007_rls_final.sql               # (histórico) RLS "cualquier authenticated"; reemplazado por 0015
+    0008…0014                        # ajustes de ENUMs, storage y columnas nombre/detalle
+    0015_rls_miembros.sql            # acceso SÓLO para miembros del rancho (tabla miembros); sin DELETE físico
+    0016_fotos_privadas.sql          # bucket de fotos privado; la app usa URLs firmadas
 /src
   /lib
     supabaseClient.js                # cliente único, lee SOLO de import.meta.env, fail-fast, sesión persistente
@@ -63,12 +66,10 @@ Para desarrollo local (Docker):
 
 ```bash
 supabase start        # levanta Postgres local y aplica las migraciones
-supabase db reset     # re-aplica migraciones desde cero + supabase/seed.sql
+supabase db reset     # re-aplica las migraciones desde cero
 ```
 
-`supabase/seed.sql` contiene datos reales de campo (deliberadamente incompletos)
-para probar la capa de sync. Es idempotente: UUIDs literales fijos y dedupe por
-`ON CONFLICT (client_id) DO NOTHING`, así que puede re-ejecutarse sin duplicar.
+Todavía no hay `supabase/seed.sql`: una base nueva arranca vacía.
 
 Las migraciones son idempotentes donde Postgres lo permite
 (`IF NOT EXISTS`, `CREATE OR REPLACE`, `DROP TRIGGER/POLICY IF EXISTS`,
@@ -96,9 +97,9 @@ bloques `DO` con captura de `duplicate_object` para los ENUMs).
   `v_integridad_padres_eventos` (eventos reproductivos) listan las referencias
   que no apuntan a un semental activo, para revisión posterior. Son dos vistas
   separadas porque el grano y las columnas de contexto difieren.
-- **RLS**: habilitado en todas las tablas con políticas **definitivas**
-  (`0007_rls_final.sql`) para el modelo "rancho único compartido" — ver
-  sección siguiente para el detalle y el porqué.
+- **RLS**: habilitado en todas las tablas; sólo los **miembros** del rancho
+  (`0015_rls_miembros.sql`) leen y escriben — ver sección siguiente para el
+  detalle y el porqué.
 
 ## 3. Modelo de acceso y autenticación
 
@@ -110,29 +111,30 @@ permisos entre usuarios autenticados, y deliberadamente **no** se agregó
 `rancho_id`, `owner_id` ni una tabla de roles — sería sobre-ingeniería para
 este tamaño de operación.
 
-**Regla RLS final** (`0007_rls_final.sql`, reemplaza la política temporal de
-`0006_rls_policies.sql`): cualquier usuario **autenticado** puede
-`SELECT`/`INSERT`/`UPDATE`/`DELETE` en las 8 tablas de datos. El rol `anon`
-no tiene ninguna policy, así que con RLS habilitado queda denegado por
-defecto (0 filas, 0 escrituras) sin necesitar una policy "denegar" explícita.
-Las políticas están separadas por operación (`authenticated_select`,
-`authenticated_insert`, `authenticated_update`, `authenticated_delete` por
-tabla) en vez de una sola `FOR ALL`, para que sean auditables y se puedan
-refinar una por una si hace falta.
+**Regla RLS actual** (`0015_rls_miembros.sql`, reemplaza a `0007`): estar
+autenticado **no basta**. Sólo los usuarios que están en la tabla
+`miembros` pueden `SELECT`/`INSERT`/`UPDATE` en las 8 tablas de datos
+(función `es_miembro()`). Así, aunque alguien se cree una cuenta llamando a
+la API de Auth con la anon key (que va dentro del JS de la app), no ve ni
+escribe nada. `anon` sigue sin acceso. No hay política `DELETE`: la app
+sólo hace soft-delete y nadie puede borrar filas para siempre. Las vistas
+(`v_potrero_actual` y las de auditoría) usan `security_invoker`, así que
+respetan las mismas reglas. Las políticas están separadas por operación
+(`miembros_select`, `miembros_insert`, `miembros_update`) para que sean
+auditables.
 
 **Camino a multi-tenant** (NO implementado, para cuando el negocio crezca a
 varios ranchos): agregar una columna `rancho_id` a cada tabla + una tabla
 `ranchos` + una tabla de membresías `usuario_id <-> rancho_id`, y cambiar el
-`USING`/`WITH CHECK` de cada policy de `0007_rls_final.sql` para filtrar por
+`USING`/`WITH CHECK` de cada policy de `0015_rls_miembros.sql` para filtrar por
 `rancho_id IN (SELECT rancho_id FROM membresias WHERE usuario_id = auth.uid())`
-en vez de `true`. Está documentado también como comentario en la propia
-migración.
+en vez de `es_miembro()`.
 
-**Storage (fotos)**: el bucket para `fotos.storage_path` todavía no se ha
-creado en este proyecto. `0007_rls_final.sql` deja el SQL de las políticas
-de `storage.objects` (misma regla: authenticated lee/escribe, anon nada)
-comentado como `TODO(fotos)`, listo para descomentar cuando se cree el
-bucket.
+**Storage (fotos)**: el bucket `gestion_ganadera_fotos` es **privado**
+(`0016_fotos_privadas.sql`, reemplaza a `0009` y `0011`). La app no usa
+URLs públicas: pide URLs **firmadas** que caducan en una hora
+(`src/lib/fotoUrls.js`), y sólo un miembro puede pedirlas, subir o borrar
+fotos.
 
 ### Cómo se crean los usuarios
 
@@ -144,6 +146,23 @@ las cuentas a mano desde el Dashboard de Supabase (**Authentication > Users
 registro público que cualquiera podría usar. Si en el futuro se necesita
 auto-registro (p. ej. onboarding de más trabajadores sin intervención
 manual), se puede agregar `signUp` detrás de un flag explícito.
+
+Alta de un usuario nuevo (dueño, trabajador, veterinario):
+
+1. Dashboard > **Authentication > Users > Add user** (correo + contraseña).
+2. SQL Editor, para darle acceso a los datos:
+
+   ```sql
+   INSERT INTO miembros (user_id, nota)
+   SELECT id, 'Trabajador' FROM auth.users WHERE email = 'correo@ejemplo.com';
+   ```
+
+Para quitarle el acceso: `DELETE FROM miembros WHERE user_id = (SELECT id
+FROM auth.users WHERE email = 'correo@ejemplo.com');`
+
+Además, apaga los registros abiertos de Auth (Dashboard > **Authentication >
+Sign In / Providers > "Allow new users to sign up"**). Con `0015` una cuenta
+ajena ya no ve nada, pero así ni siquiera se puede crear.
 
 ### Sesión persistente y uso offline
 
@@ -194,7 +213,8 @@ outbox sigue drenándose normalmente en el siguiente ciclo de sync.
 El motor de sync (`src/sync/engine.js`) usa el mismo cliente Supabase de
 `src/lib/supabaseClient.js`; con una sesión válida, sus llamadas
 (`push`→`upsert`, `pull`→`select`) se ejecutan como `authenticated` y no
-necesitan ningún cambio para funcionar bajo `0007_rls_final.sql`.
+necesitan ningún cambio para funcionar bajo `0015_rls_miembros.sql` (siempre
+que el usuario esté en `miembros`).
 
 Se validó manualmente contra un Postgres desechable (`postgres:16-alpine`
 en Docker, sin el stack completo de Supabase — las políticas usan

@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db as defaultDb } from '../../sync/db.js';
+import { todayLocalIso } from '../../lib/dates.js';
 import { registrarMovimientoBatch } from './useMovimientoMutations.js';
 import './BulkMoveModal.css';
 
 function todayIso() {
-  return new Date().toISOString().slice(0, 10);
+  return todayLocalIso();
 }
 
 export function BulkMoveModal({ db = defaultDb, animalIds, onClose }) {
